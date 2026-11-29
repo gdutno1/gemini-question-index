@@ -2,7 +2,7 @@
 // @name         Gemini 对话侧边快速索引
 // @name:en      Gemini Question Index
 // @namespace    http://tampermonkey.net/
-// @version      1.5.0
+// @version      1.5.1
 // @description  在 Gemini 和 ChatGPT 的聊天侧边列出已加载的提问，支持跳转和星标。
 // @description:en Jump to and star your prompts in a collapsible Gemini or ChatGPT outline.
 // @author       gdutno1
@@ -23,6 +23,7 @@
 
     const isChatGPT = location.hostname === 'chatgpt.com';
     const chatGPTBubble = '[data-user-message-bubble], .user-message-bubble';
+    const chatGPTMessageIds = 'data-chatgpt-search-message-ids';
     const querySelector = isChatGPT ? '[data-message-author-role="user"], [data-user-message-bubble]' :
         'user-query, [data-test-id="user-query"], [data-testid="user-query"], .user-query-container';
     const chatGPTPath = /^\/(?:$|(?:g\/g-[^/]+\/)?c\/[^/]+\/?$)/;
@@ -289,18 +290,22 @@
     let selectedIndex = -1;
     let highlightedNode;
     let highlightTimer;
+    let pendingChatGPTJump;
     let temporaryStars = new WeakSet();
 
     function readEntry(node) {
         if (isChatGPT) {
             const target = node.querySelector(chatGPTBubble) || node;
             const content = target.querySelector('.whitespace-pre-wrap') || target;
+            const searchId = target.closest(`[${chatGPTMessageIds}]`)
+                ?.getAttribute(chatGPTMessageIds).trim().split(/\s+/)[0];
             const messageId = node.closest('[data-message-id]')?.getAttribute('data-message-id') ||
-                node.closest('[data-turn-id]')?.getAttribute('data-turn-id');
+                searchId || node.closest('[data-turn-id]')?.getAttribute('data-turn-id') ||
+                target.closest('[data-turn-key]')?.getAttribute('data-turn-key');
             const text = target.getAttribute('data-user-message-has-prompt') === 'false' ? '' :
                 normalizeText(content.innerText || content.textContent);
             return {
-                node, target,
+                node, target, searchId,
                 key: messageId ? `star:chatgpt:${messageId}` : '',
                 text: text || '图片或附件'
             };
@@ -325,6 +330,10 @@
         list.children[selectedIndex]?.firstElementChild.setAttribute('aria-current', 'location');
     }
 
+    function sameMessage(entry, other) {
+        return entry.key ? entry.key === other.key : entry.node === other.node;
+    }
+
     function resolveEntryIndex(index) {
         const intended = entries[index];
         const previousRoute = route;
@@ -332,7 +341,69 @@
         if (!intended || route !== previousRoute) return -1;
 
         return sameList ? index : entries.findIndex((entry) =>
-            entry.node === intended.node && entry.text === intended.text);
+            sameMessage(entry, intended) && entry.text === intended.text);
+    }
+
+    function highlightQuestion(target) {
+        clearHighlight();
+        highlightedNode = target;
+        highlightedNode.classList.add('gemini-toc-highlight');
+        highlightTimer = setTimeout(clearHighlight, 1600);
+    }
+
+    function scrollToQuestion(target) {
+        const instant = isChatGPT || matchMedia('(prefers-reduced-motion: reduce)').matches;
+        target.scrollIntoView({ behavior: instant ? 'instant' : 'smooth', block: 'center', inline: 'nearest' });
+        highlightQuestion(target);
+    }
+
+    function cancelChatGPTJump() {
+        const jump = pendingChatGPTJump;
+        if (!jump) return;
+        pendingChatGPTJump = null;
+        clearTimeout(jump.timer);
+        if (location.href === jump.requestURL && history.state?.key === jump.key) {
+            history.replaceState(jump.state, '', jump.originalURL);
+        }
+    }
+
+    function jumpToChatGPTMessage(entry) {
+        // ChatGPT's message link can place a turn even when the transcript unmounts its DOM.
+        const originalURL = location.href;
+        const url = new URL(originalURL);
+        url.searchParams.set('messageId', entry.searchId);
+        const state = history.state;
+        const key = crypto.randomUUID();
+        const nextState = { ...state, key };
+        const jump = { originalURL, requestURL: url.href, state, key, timer: 0 };
+        const deadline = performance.now() + 2500;
+        pendingChatGPTJump = jump;
+        history.replaceState(nextState, '', url);
+        window.dispatchEvent(new PopStateEvent('popstate', { state: nextState }));
+
+        function waitForMessage() {
+            if (location.pathname !== url.pathname) {
+                cancelChatGPTJump();
+                return;
+            }
+            if (location.href !== jump.requestURL || history.state?.key !== key) {
+                const target = document.querySelector(
+                    `main [${chatGPTMessageIds}~="${CSS.escape(entry.searchId)}"] :is(${chatGPTBubble})`);
+                if (target) {
+                    cancelChatGPTJump();
+                    highlightQuestion(target);
+                    return;
+                }
+            }
+            if (performance.now() >= deadline) {
+                cancelChatGPTJump();
+                if (entry.target.isConnected) scrollToQuestion(entry.target);
+                return;
+            }
+            jump.timer = setTimeout(waitForMessage, 50);
+        }
+
+        waitForMessage();
     }
 
     function jumpToQuestion(index) {
@@ -340,13 +411,9 @@
         const entry = entries[liveIndex];
         if (!entry) return;
 
-        const target = entry.target;
-        const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
-        target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center', inline: 'nearest' });
-        clearHighlight();
-        highlightedNode = target;
-        highlightedNode.classList.add('gemini-toc-highlight');
-        highlightTimer = setTimeout(clearHighlight, 1600);
+        cancelChatGPTJump();
+        if (entry.searchId) jumpToChatGPTMessage(entry);
+        else scrollToQuestion(entry.target);
         selectedIndex = liveIndex;
         renderSelection();
     }
@@ -387,6 +454,7 @@
         const routeChanged = route !== nextRoute;
         route = nextRoute;
         if (routeChanged) {
+            cancelChatGPTJump();
             clearHighlight();
             temporaryStars = new WeakSet();
         }
@@ -402,7 +470,7 @@
                 entry.key === entries[index].key && (entry.key || entry.node === entries[index].node));
         const previousSelection = entries[selectedIndex];
         const nextSelection = routeChanged || !previousSelection ? -1 :
-            next.findIndex((entry) => entry.node === previousSelection.node);
+            next.findIndex((entry) => sameMessage(entry, previousSelection));
         entries = next;
         if (sameList) return true;
 
@@ -481,7 +549,8 @@
         attributes: true,
         attributeFilter: isChatGPT ?
             ['hidden', 'aria-hidden', 'data-message-author-role', 'data-user-message-bubble',
-                'data-user-message-has-prompt', 'data-message-id', 'data-turn-id'] :
+                'data-user-message-has-prompt', 'data-message-id', 'data-turn-id', chatGPTMessageIds,
+                'data-turn-key'] :
             ['hidden', 'aria-hidden', 'id']
     });
     window.navigation?.addEventListener('currententrychange', scheduleUpdate);
