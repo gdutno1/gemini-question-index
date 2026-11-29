@@ -2,7 +2,7 @@
 // @name         Gemini 对话侧边快速索引
 // @name:en      Gemini Question Index
 // @namespace    http://tampermonkey.net/
-// @version      1.5.2
+// @version      1.5.3
 // @description  在 Gemini 和 ChatGPT 的聊天侧边列出已加载的提问，支持跳转和星标。
 // @description:en Jump to and star your prompts in a collapsible Gemini or ChatGPT outline.
 // @author       gdutno1
@@ -14,6 +14,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @sandbox      raw
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -204,29 +205,6 @@
             outline-offset: 4px;
             border-radius: 10px;
         }
-
-        :active-view-transition-type(gemini-toc-up) { --gemini-toc-travel: -72px; }
-        :active-view-transition-type(gemini-toc-down) { --gemini-toc-travel: 72px; }
-
-        :is(:active-view-transition-type(gemini-toc-up),
-            :active-view-transition-type(gemini-toc-down))::view-transition-old(root) {
-            animation: gemini-toc-leave 280ms cubic-bezier(.2, .65, .25, 1) both;
-            mix-blend-mode: normal;
-        }
-
-        :is(:active-view-transition-type(gemini-toc-up),
-            :active-view-transition-type(gemini-toc-down))::view-transition-new(root) {
-            animation: gemini-toc-arrive 280ms cubic-bezier(.2, .65, .25, 1) both;
-            mix-blend-mode: normal;
-        }
-
-        @keyframes gemini-toc-leave {
-            to { translate: 0 calc(-1 * var(--gemini-toc-travel)); opacity: 0; }
-        }
-
-        @keyframes gemini-toc-arrive {
-            from { translate: 0 var(--gemini-toc-travel); opacity: 0; }
-        }
     `);
 
     function makeButton(label, id) {
@@ -315,7 +293,7 @@
     let highlightedNode;
     let highlightTimer;
     let pendingChatGPTJump;
-    let chatGPTTransition;
+    let activeScroll;
     let rememberedQuestions = [];
     let lastScrollTop = 0;
     let temporaryStars = new WeakSet();
@@ -392,7 +370,10 @@
         if (location.href === jump.requestURL && history.state?.key === jump.key) {
             history.replaceState(jump.state, '', jump.originalURL);
         }
-        jump.complete();
+    }
+
+    function chatGPTMessageSelector(searchId) {
+        return `[${chatGPTMessageIds}~="${CSS.escape(searchId)}"] :is(${chatGPTBubble})`;
     }
 
     function jumpToChatGPTMessage(entry) {
@@ -404,7 +385,6 @@
         const key = crypto.randomUUID();
         const nextState = { ...state, key };
         const jump = { originalURL, requestURL: url.href, state, key, timer: 0 };
-        const completed = new Promise((resolve) => { jump.complete = resolve; });
         const deadline = performance.now() + 2500;
         pendingChatGPTJump = jump;
         history.replaceState(nextState, '', url);
@@ -416,8 +396,7 @@
                 return;
             }
             if (location.href !== jump.requestURL || history.state?.key !== key) {
-                const target = document.querySelector(
-                    `main [${chatGPTMessageIds}~="${CSS.escape(entry.searchId)}"] :is(${chatGPTBubble})`);
+                const target = document.querySelector(`main ${chatGPTMessageSelector(entry.searchId)}`);
                 if (target) {
                     cancelChatGPTJump();
                     highlightQuestion(target);
@@ -433,42 +412,115 @@
         }
 
         waitForMessage();
-        return completed;
     }
 
-    function stopChatGPTTransition() {
-        chatGPTTransition?.skipTransition();
-        chatGPTTransition = null;
+    function stopChatGPTScroll() {
+        if (activeScroll) {
+            cancelAnimationFrame(activeScroll.frame);
+            activeScroll.input.abort();
+            activeScroll = null;
+        }
         cancelChatGPTJump();
+    }
+
+    function getChatGPTScrollController(scroller) {
+        // Use the transcript's own scroll bookkeeping while it recycles distant turns.
+        const fiberKey = Object.keys(scroller).find((name) => name.startsWith('__reactFiber$'));
+        if (!fiberKey) return null;
+        for (let fiber = scroller[fiberKey]; fiber; fiber = fiber.return) {
+            const controller = fiber.memoizedProps?.value;
+            if (typeof controller?.scrollToDistanceFromBottomPx === 'function' &&
+                typeof controller.getLastScrollDistanceFromBottomPx === 'function' &&
+                controller.getScrollElement?.() === scroller) {
+                return controller;
+            }
+        }
+        return null;
     }
 
     function scrollChatGPT(entry, index) {
         const scroller = document.querySelector(chatGPTScroller);
-        if (!scroller?.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        if (!scroller || matchMedia('(prefers-reduced-motion: reduce)').matches) {
             jumpToChatGPTMessage(entry);
             return;
         }
 
-        const viewport = scroller.getBoundingClientRect();
-        const firstVisible = entries.findIndex(({ target }) =>
-            target && target.getBoundingClientRect().bottom > viewport.top);
-        const upwards = entry.target ?
-            entry.target.getBoundingClientRect().top < viewport.top + viewport.height / 2 :
-            firstVisible > index;
-        const transition = scroller.startViewTransition({
-            types: [upwards ? 'gemini-toc-up' : 'gemini-toc-down'],
-            update: () => {
-                if (chatGPTTransition === transition) return jumpToChatGPTMessage(entry);
+        function distanceTo(target) {
+            const viewport = scroller.getBoundingClientRect();
+            const bubble = target.getBoundingClientRect();
+            return (bubble.top - viewport.top + (Math.min(bubble.height, viewport.height) - viewport.height) / 2) /
+                (scroller.currentCSSZoom || 1);
+        }
+
+        let nearestIndex = selectedIndex;
+        let nearestDistance = Infinity;
+        entries.forEach(({ target }, candidateIndex) => {
+            if (!target?.isConnected) return;
+            const distance = Math.abs(distanceTo(target));
+            if (distance < nearestDistance) {
+                nearestIndex = candidateIndex;
+                nearestDistance = distance;
             }
         });
-        chatGPTTransition = transition;
-        const animationDeadline = setTimeout(() => transition.skipTransition(), 300);
-        const stopWaiting = () => clearTimeout(animationDeadline);
-        transition.ready.then(stopWaiting, stopWaiting);
-        const clearTransition = () => {
-            if (chatGPTTransition === transition) chatGPTTransition = null;
-        };
-        transition.finished.then(clearTransition, clearTransition);
+        const controller = getChatGPTScrollController(scroller);
+        const selector = chatGPTMessageSelector(entry.searchId);
+        const input = new AbortController();
+        const scroll = { frame: 0, input };
+        activeScroll = scroll;
+
+        for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
+            scroller.addEventListener(event, stopChatGPTScroll, { passive: true, signal: input.signal });
+        }
+        window.addEventListener('blur', stopChatGPTScroll, { signal: input.signal });
+
+        let direction = index < nearestIndex ? -1 : 1;
+        let speed = 0;
+        let stoppedFrames = 0;
+        let alignedFrames = 0;
+        const started = performance.now();
+        let previousFrame = started;
+
+        function move(now) {
+            if (!scroller.isConnected || route !== location.pathname) {
+                stopChatGPTScroll();
+                return;
+            }
+
+            const target = scroller.querySelector(selector);
+            const distance = target ? distanceTo(target) : direction * Infinity;
+            const remaining = Math.abs(distance);
+            alignedFrames = remaining < 2 ? alignedFrames + 1 : 0;
+
+            if (alignedFrames >= 3 || stoppedFrames >= 12 || (!controller && now - started > 12000)) {
+                stopChatGPTScroll();
+                const viewport = scroller.getBoundingClientRect();
+                const bubble = target?.getBoundingClientRect();
+                if (bubble && bubble.bottom > viewport.top && bubble.top < viewport.bottom) highlightQuestion(target);
+                else jumpToChatGPTMessage(entry);
+                return;
+            }
+
+            const seconds = Math.min((now - previousFrame) / 1000, .032);
+            previousFrame = now;
+            if (remaining >= 2) {
+                const nextDirection = Math.sign(distance);
+                if (nextDirection !== direction) speed = 0;
+                direction = nextDirection;
+                speed = Math.min(6500, scroller.clientHeight * 8.5, Math.sqrt(remaining) * 50, speed + 14000 * seconds);
+                const step = direction * Math.min(remaining, Math.max(1, speed * seconds));
+                const before = scroller.scrollTop;
+                if (controller) {
+                    const fromBottom = controller.getLastScrollDistanceFromBottomPx();
+                    controller.scrollToDistanceFromBottomPx(fromBottom - step, 'instant', 'user');
+                } else {
+                    scroller.scrollBy({ top: step, behavior: 'instant' });
+                }
+                stoppedFrames = Math.abs(scroller.scrollTop - before) < .25 ? stoppedFrames + 1 : 0;
+            }
+            scroll.frame = requestAnimationFrame(move);
+        }
+
+        scroll.frame = requestAnimationFrame(move);
     }
 
     function jumpToQuestion(index) {
@@ -476,7 +528,7 @@
         const entry = entries[liveIndex];
         if (!entry) return;
 
-        stopChatGPTTransition();
+        stopChatGPTScroll();
         if (entry.searchId) scrollChatGPT(entry, liveIndex);
         else scrollToQuestion(entry.target);
         selectedIndex = liveIndex;
@@ -550,7 +602,7 @@
         const routeChanged = route !== nextRoute;
         route = nextRoute;
         if (routeChanged) {
-            stopChatGPTTransition();
+            stopChatGPTScroll();
             clearHighlight();
             temporaryStars = new WeakSet();
             rememberedQuestions = [];
