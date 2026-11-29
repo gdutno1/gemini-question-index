@@ -506,8 +506,13 @@
                 const nextDirection = Math.sign(distance);
                 if (nextDirection !== direction) speed = 0;
                 direction = nextDirection;
-                speed = Math.min(6500, scroller.clientHeight * 8.5, Math.sqrt(remaining) * 50, speed + 14000 * seconds);
-                const step = direction * Math.min(remaining, Math.max(1, speed * seconds));
+                const viewportHeight = scroller.clientHeight;
+                const distanceInScreens = remaining / Math.max(1, viewportHeight);
+                const longJumpBoost = 1 + 0.65 * Math.min(1, Math.max(0, (distanceInScreens - 1) / 4));
+                const brakingSpeed = Math.sqrt(remaining) * 50 * longJumpBoost;
+                speed = Math.min(9000, viewportHeight * 12, brakingSpeed, speed + 14000 * seconds);
+                const frameStep = Math.min(speed * seconds, viewportHeight * 0.3);
+                const step = direction * Math.min(remaining, Math.max(1, frameStep));
                 const before = scroller.scrollTop;
                 if (controller) {
                     const fromBottom = controller.getLastScrollDistanceFromBottomPx();
