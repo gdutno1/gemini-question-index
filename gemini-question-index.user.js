@@ -2,7 +2,7 @@
 // @name         Gemini 对话侧边快速索引
 // @name:en      Gemini Question Index
 // @namespace    http://tampermonkey.net/
-// @version      1.5.1
+// @version      1.5.2
 // @description  在 Gemini 和 ChatGPT 的聊天侧边列出已加载的提问，支持跳转和星标。
 // @description:en Jump to and star your prompts in a collapsible Gemini or ChatGPT outline.
 // @author       gdutno1
@@ -24,6 +24,7 @@
     const isChatGPT = location.hostname === 'chatgpt.com';
     const chatGPTBubble = '[data-user-message-bubble], .user-message-bubble';
     const chatGPTMessageIds = 'data-chatgpt-search-message-ids';
+    const chatGPTScroller = 'main [data-app-action-timeline-scroll]';
     const querySelector = isChatGPT ? '[data-message-author-role="user"], [data-user-message-bubble]' :
         'user-query, [data-test-id="user-query"], [data-testid="user-query"], .user-query-container';
     const chatGPTPath = /^\/(?:$|(?:g\/g-[^/]+\/)?c\/[^/]+\/?$)/;
@@ -203,6 +204,29 @@
             outline-offset: 4px;
             border-radius: 10px;
         }
+
+        :active-view-transition-type(gemini-toc-up) { --gemini-toc-travel: -72px; }
+        :active-view-transition-type(gemini-toc-down) { --gemini-toc-travel: 72px; }
+
+        :is(:active-view-transition-type(gemini-toc-up),
+            :active-view-transition-type(gemini-toc-down))::view-transition-old(root) {
+            animation: gemini-toc-leave 280ms cubic-bezier(.2, .65, .25, 1) both;
+            mix-blend-mode: normal;
+        }
+
+        :is(:active-view-transition-type(gemini-toc-up),
+            :active-view-transition-type(gemini-toc-down))::view-transition-new(root) {
+            animation: gemini-toc-arrive 280ms cubic-bezier(.2, .65, .25, 1) both;
+            mix-blend-mode: normal;
+        }
+
+        @keyframes gemini-toc-leave {
+            to { translate: 0 calc(-1 * var(--gemini-toc-travel)); opacity: 0; }
+        }
+
+        @keyframes gemini-toc-arrive {
+            from { translate: 0 var(--gemini-toc-travel); opacity: 0; }
+        }
     `);
 
     function makeButton(label, id) {
@@ -291,6 +315,9 @@
     let highlightedNode;
     let highlightTimer;
     let pendingChatGPTJump;
+    let chatGPTTransition;
+    let rememberedQuestions = [];
+    let lastScrollTop = 0;
     let temporaryStars = new WeakSet();
 
     function readEntry(node) {
@@ -352,7 +379,7 @@
     }
 
     function scrollToQuestion(target) {
-        const instant = isChatGPT || matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const instant = matchMedia('(prefers-reduced-motion: reduce)').matches;
         target.scrollIntoView({ behavior: instant ? 'instant' : 'smooth', block: 'center', inline: 'nearest' });
         highlightQuestion(target);
     }
@@ -365,6 +392,7 @@
         if (location.href === jump.requestURL && history.state?.key === jump.key) {
             history.replaceState(jump.state, '', jump.originalURL);
         }
+        jump.complete();
     }
 
     function jumpToChatGPTMessage(entry) {
@@ -376,6 +404,7 @@
         const key = crypto.randomUUID();
         const nextState = { ...state, key };
         const jump = { originalURL, requestURL: url.href, state, key, timer: 0 };
+        const completed = new Promise((resolve) => { jump.complete = resolve; });
         const deadline = performance.now() + 2500;
         pendingChatGPTJump = jump;
         history.replaceState(nextState, '', url);
@@ -397,13 +426,49 @@
             }
             if (performance.now() >= deadline) {
                 cancelChatGPTJump();
-                if (entry.target.isConnected) scrollToQuestion(entry.target);
+                if (entry.target?.isConnected) scrollToQuestion(entry.target);
                 return;
             }
             jump.timer = setTimeout(waitForMessage, 50);
         }
 
         waitForMessage();
+        return completed;
+    }
+
+    function stopChatGPTTransition() {
+        chatGPTTransition?.skipTransition();
+        chatGPTTransition = null;
+        cancelChatGPTJump();
+    }
+
+    function scrollChatGPT(entry, index) {
+        const scroller = document.querySelector(chatGPTScroller);
+        if (!scroller?.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            jumpToChatGPTMessage(entry);
+            return;
+        }
+
+        const viewport = scroller.getBoundingClientRect();
+        const firstVisible = entries.findIndex(({ target }) =>
+            target && target.getBoundingClientRect().bottom > viewport.top);
+        const upwards = entry.target ?
+            entry.target.getBoundingClientRect().top < viewport.top + viewport.height / 2 :
+            firstVisible > index;
+        const transition = scroller.startViewTransition({
+            types: [upwards ? 'gemini-toc-up' : 'gemini-toc-down'],
+            update: () => {
+                if (chatGPTTransition === transition) return jumpToChatGPTMessage(entry);
+            }
+        });
+        chatGPTTransition = transition;
+        const animationDeadline = setTimeout(() => transition.skipTransition(), 300);
+        const stopWaiting = () => clearTimeout(animationDeadline);
+        transition.ready.then(stopWaiting, stopWaiting);
+        const clearTransition = () => {
+            if (chatGPTTransition === transition) chatGPTTransition = null;
+        };
+        transition.finished.then(clearTransition, clearTransition);
     }
 
     function jumpToQuestion(index) {
@@ -411,8 +476,8 @@
         const entry = entries[liveIndex];
         if (!entry) return;
 
-        cancelChatGPTJump();
-        if (entry.searchId) jumpToChatGPTMessage(entry);
+        stopChatGPTTransition();
+        if (entry.searchId) scrollChatGPT(entry, liveIndex);
         else scrollToQuestion(entry.target);
         selectedIndex = liveIndex;
         renderSelection();
@@ -447,6 +512,37 @@
         renderStar(row, row.lastElementChild, starred);
     }
 
+    function mergeChatGPTQuestions(mounted, scrollTop) {
+        // Match overlapping turns to keep their order as ChatGPT recycles the transcript.
+        const known = new Set(rememberedQuestions.map(({ key }) => key));
+        const live = new Map();
+        const before = new Map();
+        let insertions = [];
+        let lastMatch;
+        for (const entry of mounted) {
+            if (!known.has(entry.key)) {
+                insertions.push(entry);
+                continue;
+            }
+            before.set(entry.key, insertions);
+            insertions = [];
+            live.set(entry.key, entry);
+            lastMatch = entry.key;
+        }
+
+        const merged = lastMatch ? rememberedQuestions.flatMap((entry) => [
+            ...(before.get(entry.key) || []),
+            live.get(entry.key) || entry,
+            ...(entry.key === lastMatch ? insertions : [])
+        ]) : scrollTop < lastScrollTop ?
+            [...mounted, ...rememberedQuestions] : [...rememberedQuestions, ...mounted];
+
+        if (mounted.length) lastScrollTop = scrollTop;
+        rememberedQuestions = merged.filter(({ searchId }) => searchId)
+            .map(({ key, searchId, text }) => ({ key, searchId, text, node: null, target: null }));
+        return merged;
+    }
+
     function updateIndex() {
         if (!container.isConnected) document.body.append(container);
 
@@ -454,16 +550,22 @@
         const routeChanged = route !== nextRoute;
         route = nextRoute;
         if (routeChanged) {
-            cancelChatGPTJump();
+            stopChatGPTTransition();
             clearHighlight();
             temporaryStars = new WeakSet();
+            rememberedQuestions = [];
+            lastScrollTop = 0;
         }
-        const nodes = isChatGPT && !chatGPTPath.test(route) ? [] :
+        const chatGPTChat = isChatGPT && chatGPTPath.test(route);
+        const scroller = chatGPTChat && route !== '/' ? document.querySelector(chatGPTScroller) : null;
+        const nodes = isChatGPT && !chatGPTChat ? [] :
             document.querySelectorAll(isChatGPT ?
                 `main :is(${querySelector}):not([data-message-author-role="assistant"] *)` : querySelector);
-        const next = Array.from(nodes)
+        const mounted = Array.from(nodes)
             .filter((node) => !node.parentElement?.closest(querySelector) && !node.closest('[hidden], [aria-hidden="true"]'))
             .map(readEntry);
+        const next = chatGPTChat && (scroller || rememberedQuestions.length) ?
+            mergeChatGPTQuestions(mounted, scroller?.scrollTop ?? lastScrollTop) : mounted;
 
         const sameList = !routeChanged && next.length === entries.length &&
             next.every((entry, index) => entry.text === entries[index].text &&

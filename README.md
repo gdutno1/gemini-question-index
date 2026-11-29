@@ -14,6 +14,7 @@
 - 条目按提问顺序排列。点任一条，页面会滚动到原提问并短暂高亮。鼠标悬停在条目上可看完整提问。
 - 点击条目右侧的「☆」加星标，文字会变成琥珀色。再次点击「★」可取消。带有消息 ID 的提问在刷新页面或重新打开对话后会保留星标。
 - 发送新提问、修改提问或切换对话后，目录会随页面更新。长对话里可以先向上滚动加载更早的消息，必要时点「刷新」重新读取目录。
+- ChatGPT 长对话中，目录会记住本次打开对话以来已读取的提问，滚动或跳转后仍可从目录回到这些消息。
 
 ## 安装
 
@@ -32,7 +33,7 @@
 
 ## English
 
-Gemini / ChatGPT Question Index adds a collapsible list of your prompts to the right side of Gemini and regular ChatGPT chats. Select a prompt to scroll to the original message and briefly highlight it. The list updates as the page loads prompts or you switch chats. The panel labels are in Simplified Chinese.
+Gemini / ChatGPT Question Index adds a collapsible list of your prompts to the right side of Gemini and regular ChatGPT chats. Select a prompt to scroll to the original message and briefly highlight it. In ChatGPT, the list remembers prompts as you scroll or jump within the current chat. The panel labels are in Simplified Chinese.
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) for Edge or Chrome.
 2. Enable **Allow User Scripts** in the browser's extension settings for Tampermonkey. See [Tampermonkey's permission guide](https://www.tampermonkey.net/faq.php?q=Q209).
