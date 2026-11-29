@@ -2,14 +2,18 @@
 // @name         Gemini 对话侧边快速索引
 // @name:en      Gemini Question Index
 // @namespace    http://tampermonkey.net/
-// @version      1.4.0
-// @description  在 Gemini 当前对话的右侧列出已加载的提问，点击即可定位。
-// @description:en Jump to your prompts from a collapsible outline in the current Gemini chat.
+// @version      1.5.0
+// @description  在 Gemini 和 ChatGPT 的聊天侧边列出已加载的提问，支持跳转和星标。
+// @description:en Jump to and star your prompts in a collapsible Gemini or ChatGPT outline.
 // @author       gdutno1
 // @homepageURL  https://github.com/gdutno1/gemini-question-index
 // @supportURL   https://github.com/gdutno1/gemini-question-index/issues
 // @match        https://gemini.google.com/*
+// @match        https://chatgpt.com/*
 // @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -17,10 +21,15 @@
 (function () {
     'use strict';
 
-    const querySelector = 'user-query, [data-test-id="user-query"], [data-testid="user-query"], .user-query-container';
+    const isChatGPT = location.hostname === 'chatgpt.com';
+    const chatGPTBubble = '[data-user-message-bubble], .user-message-bubble';
+    const querySelector = isChatGPT ? '[data-message-author-role="user"], [data-user-message-bubble]' :
+        'user-query, [data-test-id="user-query"], [data-testid="user-query"], .user-query-container';
+    const chatGPTPath = /^\/(?:$|(?:g\/g-[^/]+\/)?c\/[^/]+\/?$)/;
     const container = document.createElement('div');
     container.id = 'gemini-toc-container';
     if (document.getElementById(container.id)) return;
+    container.hidden = isChatGPT;
 
     GM_addStyle(`
         #gemini-toc-container {
@@ -30,6 +39,8 @@
             --toc-border: light-dark(#dadce0, #4c4f54);
             --toc-accent: light-dark(#174ea6, #a8c7fa);
             --toc-hover: light-dark(#e8f0fe, #303e55);
+            --toc-star: light-dark(#8a4b08, #ffcf79);
+            --toc-star-surface: light-dark(#fff4dc, #3a2c1d);
             color-scheme: light dark;
             position: fixed;
             inset: 84px 16px auto auto;
@@ -43,8 +54,10 @@
             pointer-events: none;
         }
 
-        body.light-theme #gemini-toc-container { color-scheme: light; }
-        body.dark-theme #gemini-toc-container { color-scheme: dark; }
+        #gemini-toc-container[hidden] { display: none; }
+
+        html.light #gemini-toc-container, body.light-theme #gemini-toc-container { color-scheme: light; }
+        html.dark #gemini-toc-container, body.dark-theme #gemini-toc-container { color-scheme: dark; }
 
         #gemini-toc-container button {
             color: inherit;
@@ -113,7 +126,18 @@
             list-style: none;
         }
 
-        #gemini-toc-list button {
+        #gemini-toc-list li {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 34px;
+            align-items: center;
+            border-radius: 6px;
+        }
+
+        #gemini-toc-list li[data-starred] {
+            background: var(--toc-star-surface);
+        }
+
+        #gemini-toc-list .gemini-toc-jump {
             display: grid;
             grid-template-columns: minmax(1.65em, auto) minmax(0, 1fr);
             gap: 5px;
@@ -127,6 +151,31 @@
 
         #gemini-toc-container button:hover, #gemini-toc-list button[aria-current] {
             background: var(--toc-hover);
+        }
+
+        #gemini-toc-list .gemini-toc-star {
+            display: grid;
+            place-items: center;
+            width: 32px;
+            height: 32px;
+            padding: 0;
+            border: 0;
+            border-radius: 6px;
+            background: transparent;
+            color: var(--toc-muted);
+            font-size: 18px;
+        }
+
+        #gemini-toc-list .gemini-toc-star:hover {
+            background: var(--toc-hover);
+        }
+
+        #gemini-toc-list li[data-starred] :is(.gemini-toc-summary, .gemini-toc-star) {
+            color: var(--toc-star);
+        }
+
+        #gemini-toc-list li[data-starred] .gemini-toc-summary {
+            font-weight: 600;
         }
 
         .gemini-toc-index {
@@ -209,7 +258,7 @@
     toggle.addEventListener('click', () => setPanelOpen(panelArea.hidden));
     refresh.addEventListener('click', updateIndex);
 
-    function readQuestion(node) {
+    function readGeminiQuestion(node) {
         const lines = node.querySelectorAll('.query-text-line');
         if (lines.length) {
             const text = Array.from(lines, (line) => line.innerText || line.textContent).join(' ');
@@ -240,6 +289,30 @@
     let selectedIndex = -1;
     let highlightedNode;
     let highlightTimer;
+    let temporaryStars = new WeakSet();
+
+    function readEntry(node) {
+        if (isChatGPT) {
+            const target = node.querySelector(chatGPTBubble) || node;
+            const content = target.querySelector('.whitespace-pre-wrap') || target;
+            const messageId = node.closest('[data-message-id]')?.getAttribute('data-message-id') ||
+                node.closest('[data-turn-id]')?.getAttribute('data-turn-id');
+            const text = target.getAttribute('data-user-message-has-prompt') === 'false' ? '' :
+                normalizeText(content.innerText || content.textContent);
+            return {
+                node, target,
+                key: messageId ? `star:chatgpt:${messageId}` : '',
+                text: text || '图片或附件'
+            };
+        }
+
+        const target = node.querySelector('.query-content[id^="user-query-content-"]') || node;
+        return {
+            node, target,
+            key: target.id ? `star:gemini:${route}:${target.id}` : '',
+            text: readGeminiQuestion(node)
+        };
+    }
 
     function clearHighlight() {
         highlightedNode?.classList.remove('gemini-toc-highlight');
@@ -252,18 +325,22 @@
         list.children[selectedIndex]?.firstElementChild.setAttribute('aria-current', 'location');
     }
 
-    function jumpToQuestion(index) {
+    function resolveEntryIndex(index) {
         const intended = entries[index];
         const previousRoute = route;
         const sameList = updateIndex();
-        if (!intended || route !== previousRoute) return;
+        if (!intended || route !== previousRoute) return -1;
 
-        const liveIndex = sameList ? index : entries.findIndex((entry) =>
+        return sameList ? index : entries.findIndex((entry) =>
             entry.node === intended.node && entry.text === intended.text);
+    }
+
+    function jumpToQuestion(index) {
+        const liveIndex = resolveEntryIndex(index);
         const entry = entries[liveIndex];
         if (!entry) return;
 
-        const target = entry.node.querySelector('.query-content[id^="user-query-content-"]') || entry.node;
+        const target = entry.target;
         const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
         target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center', inline: 'nearest' });
         clearHighlight();
@@ -274,27 +351,69 @@
         renderSelection();
     }
 
+    function isStarred(entry) {
+        return entry.key ? GM_getValue(entry.key, false) : temporaryStars.has(entry.node);
+    }
+
+    function renderStar(row, button, starred) {
+        row.toggleAttribute('data-starred', starred);
+        button.setAttribute('aria-pressed', String(starred));
+        button.textContent = starred ? '★' : '☆';
+        button.title = starred ? '取消星标' : '加星标';
+    }
+
+    function toggleStar(index) {
+        const liveIndex = resolveEntryIndex(index);
+        const entry = entries[liveIndex];
+        if (!entry) return;
+
+        const starred = !isStarred(entry);
+        if (entry.key) {
+            if (starred) GM_setValue(entry.key, true);
+            else GM_deleteValue(entry.key);
+        } else if (starred) {
+            temporaryStars.add(entry.node);
+        } else {
+            temporaryStars.delete(entry.node);
+        }
+        const row = list.children[liveIndex];
+        renderStar(row, row.lastElementChild, starred);
+    }
+
     function updateIndex() {
         if (!container.isConnected) document.body.append(container);
 
         const nextRoute = location.pathname;
         const routeChanged = route !== nextRoute;
         route = nextRoute;
-        const next = Array.from(document.querySelectorAll(querySelector))
+        if (routeChanged) {
+            clearHighlight();
+            temporaryStars = new WeakSet();
+        }
+        const nodes = isChatGPT && !chatGPTPath.test(route) ? [] :
+            document.querySelectorAll(isChatGPT ?
+                `main :is(${querySelector}):not([data-message-author-role="assistant"] *)` : querySelector);
+        const next = Array.from(nodes)
             .filter((node) => !node.parentElement?.closest(querySelector) && !node.closest('[hidden], [aria-hidden="true"]'))
-            .map((node) => ({ node, text: readQuestion(node) }));
+            .map(readEntry);
 
         const sameList = !routeChanged && next.length === entries.length &&
-            next.every((entry, index) => entry.text === entries[index].text);
+            next.every((entry, index) => entry.text === entries[index].text &&
+                entry.key === entries[index].key && (entry.key || entry.node === entries[index].node));
         const previousSelection = entries[selectedIndex];
         const nextSelection = routeChanged || !previousSelection ? -1 :
             next.findIndex((entry) => entry.node === previousSelection.node);
         entries = next;
-        if (routeChanged) clearHighlight();
         if (sameList) return true;
 
         selectedIndex = nextSelection;
-        const focusedIndex = Array.prototype.indexOf.call(list.children, document.activeElement?.parentElement);
+        const focused = document.activeElement;
+        const focusedIndex = Array.prototype.indexOf.call(list.children, focused?.parentElement);
+        const focusedStar = focused?.classList.contains('gemini-toc-star');
+        if (isChatGPT) {
+            container.hidden = entries.length === 0;
+            if (container.hidden) setPanelOpen(false);
+        }
         toggle.textContent = `提问目录 · ${entries.length}`;
         empty.hidden = entries.length > 0;
         list.hidden = entries.length === 0;
@@ -302,6 +421,7 @@
         const rows = entries.map((entry, index) => {
             const row = document.createElement('li');
             const button = makeButton('');
+            button.className = 'gemini-toc-jump';
             button.title = entry.text;
             const number = document.createElement('span');
             number.className = 'gemini-toc-index';
@@ -311,14 +431,19 @@
             summary.textContent = entry.text;
             button.append(number, summary);
             button.addEventListener('click', () => jumpToQuestion(index));
-            row.append(button);
+            const star = makeButton('');
+            star.className = 'gemini-toc-star';
+            star.setAttribute('aria-label', `第 ${index + 1} 条提问的星标`);
+            renderStar(row, star, isStarred(entry));
+            star.addEventListener('click', () => toggleStar(index));
+            row.append(button, star);
             return row;
         });
         list.replaceChildren(...rows);
         renderSelection();
 
         if (focusedIndex >= 0) {
-            const focusTarget = (!routeChanged && rows[focusedIndex]?.firstElementChild) || toggle;
+            const focusTarget = (!routeChanged && rows[focusedIndex]?.children[focusedStar ? 1 : 0]) || toggle;
             focusTarget.focus({ preventScroll: true });
         }
         return false;
@@ -336,6 +461,8 @@
 
     function affectsQuestions(change) {
         if (container.contains(change.target)) return false;
+        if (isChatGPT && (change.attributeName === 'data-message-author-role' ||
+            change.attributeName === 'data-user-message-bubble')) return true;
         const element = change.target instanceof Element ? change.target : change.target.parentElement;
         if (element?.closest(querySelector)) return true;
         if (change.type === 'attributes') return Boolean(element?.querySelector(querySelector));
@@ -352,7 +479,10 @@
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['hidden', 'aria-hidden']
+        attributeFilter: isChatGPT ?
+            ['hidden', 'aria-hidden', 'data-message-author-role', 'data-user-message-bubble',
+                'data-user-message-has-prompt', 'data-message-id', 'data-turn-id'] :
+            ['hidden', 'aria-hidden', 'id']
     });
     window.navigation?.addEventListener('currententrychange', scheduleUpdate);
     window.addEventListener('popstate', scheduleUpdate);
