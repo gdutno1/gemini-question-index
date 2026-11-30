@@ -2,7 +2,7 @@
 // @name         Gemini 对话侧边快速索引
 // @name:en      Gemini Question Index
 // @namespace    http://tampermonkey.net/
-// @version      1.5.3
+// @version      1.5.5
 // @description  在 Gemini 和 ChatGPT 的聊天侧边列出已加载的提问，支持跳转和星标。
 // @description:en Jump to and star your prompts in a collapsible Gemini or ChatGPT outline.
 // @author       gdutno1
@@ -26,6 +26,8 @@
     const chatGPTBubble = '[data-user-message-bubble], .user-message-bubble';
     const chatGPTMessageIds = 'data-chatgpt-search-message-ids';
     const chatGPTScroller = 'main [data-app-action-timeline-scroll]';
+    const chatGPTJumpBudget = 960; // Leave time for the browser to paint the final frame.
+    const chatGPTSearchBudget = 12000;
     const querySelector = isChatGPT ? '[data-message-author-role="user"], [data-user-message-bubble]' :
         'user-query, [data-test-id="user-query"], [data-testid="user-query"], .user-query-container';
     const chatGPTPath = /^\/(?:$|(?:g\/g-[^/]+\/)?c\/[^/]+\/?$)/;
@@ -292,7 +294,6 @@
     let selectedIndex = -1;
     let highlightedNode;
     let highlightTimer;
-    let pendingChatGPTJump;
     let activeScroll;
     let rememberedQuestions = [];
     let lastScrollTop = 0;
@@ -362,65 +363,38 @@
         highlightQuestion(target);
     }
 
-    function cancelChatGPTJump() {
-        const jump = pendingChatGPTJump;
-        if (!jump) return;
-        pendingChatGPTJump = null;
-        clearTimeout(jump.timer);
-        if (location.href === jump.requestURL && history.state?.key === jump.key) {
-            history.replaceState(jump.state, '', jump.originalURL);
-        }
-    }
-
     function chatGPTMessageSelector(searchId) {
-        return `[${chatGPTMessageIds}~="${CSS.escape(searchId)}"] :is(${chatGPTBubble})`;
+        const turn = `[${chatGPTMessageIds}~="${CSS.escape(searchId)}"]`;
+        return `:is(${turn} :is(${chatGPTBubble}), ${turn}:is(${chatGPTBubble}))`;
     }
 
-    function jumpToChatGPTMessage(entry) {
-        // ChatGPT's message link can place a turn even when the transcript unmounts its DOM.
+    function requestChatGPTMessage(scroll, searchId) {
+        // Let ChatGPT find a turn that the virtualized transcript hasn't mounted.
         const originalURL = location.href;
         const url = new URL(originalURL);
-        url.searchParams.set('messageId', entry.searchId);
+        url.searchParams.set('messageId', searchId);
         const state = history.state;
         const key = crypto.randomUUID();
         const nextState = { ...state, key };
-        const jump = { originalURL, requestURL: url.href, state, key, timer: 0 };
-        const deadline = performance.now() + 2500;
-        pendingChatGPTJump = jump;
+        const requestURL = url.href;
+        const isPending = () => location.href === requestURL && history.state?.key === key;
+        scroll.messageLink = {
+            expiresAt: performance.now() + 2500,
+            restore() {
+                if (isPending()) history.replaceState(state, '', originalURL);
+            }
+        };
         history.replaceState(nextState, '', url);
         window.dispatchEvent(new PopStateEvent('popstate', { state: nextState }));
-
-        function waitForMessage() {
-            if (location.pathname !== url.pathname) {
-                cancelChatGPTJump();
-                return;
-            }
-            if (location.href !== jump.requestURL || history.state?.key !== key) {
-                const target = document.querySelector(`main ${chatGPTMessageSelector(entry.searchId)}`);
-                if (target) {
-                    cancelChatGPTJump();
-                    highlightQuestion(target);
-                    return;
-                }
-            }
-            if (performance.now() >= deadline) {
-                cancelChatGPTJump();
-                if (entry.target?.isConnected) scrollToQuestion(entry.target);
-                return;
-            }
-            jump.timer = setTimeout(waitForMessage, 50);
-        }
-
-        waitForMessage();
     }
 
     function stopChatGPTScroll() {
-        if (activeScroll) {
-            cancelAnimationFrame(activeScroll.frame);
-            activeScroll.input.abort();
-            activeScroll = null;
-        }
-        cancelChatGPTJump();
+        const scroll = activeScroll;
+        if (!scroll) return;
+        activeScroll = null;
+        cancelAnimationFrame(scroll.frame);
+        scroll.input.abort();
+        scroll.messageLink?.restore();
     }
 
     function getChatGPTScrollController(scroller) {
@@ -438,103 +412,172 @@
         return null;
     }
 
-    function scrollChatGPT(entry, index) {
-        const scroller = document.querySelector(chatGPTScroller);
-        if (!scroller || matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            jumpToChatGPTMessage(entry);
-            return;
-        }
+    function distanceToChatGPTQuestion(scroller, target) {
+        const viewport = scroller.getBoundingClientRect();
+        const bubble = target.getBoundingClientRect();
+        const zoom = scroller.currentCSSZoom || 1;
+        const height = scroller.clientHeight;
+        return (bubble.top - viewport.top) / zoom - scroller.clientTop +
+            (Math.min(bubble.height / zoom, height) - height) / 2;
+    }
 
-        function distanceTo(target) {
-            const viewport = scroller.getBoundingClientRect();
-            const bubble = target.getBoundingClientRect();
-            return (bubble.top - viewport.top + (Math.min(bubble.height, viewport.height) - viewport.height) / 2) /
-                (scroller.currentCSSZoom || 1);
-        }
-
+    function chatGPTSearchDirection(scroller, entry, index) {
+        const currentIndex = entries.findIndex((candidate) => sameMessage(entry, candidate));
         let nearestIndex = selectedIndex;
         let nearestDistance = Infinity;
         entries.forEach(({ target }, candidateIndex) => {
-            if (!target?.isConnected) return;
-            const distance = Math.abs(distanceTo(target));
+            if (!scroller.contains(target) || !target.getClientRects().length) return;
+            const distance = Math.abs(distanceToChatGPTQuestion(scroller, target));
             if (distance < nearestDistance) {
                 nearestIndex = candidateIndex;
                 nearestDistance = distance;
             }
         });
-        const controller = getChatGPTScrollController(scroller);
-        const selector = chatGPTMessageSelector(entry.searchId);
+        return (currentIndex < 0 ? index : currentIndex) < nearestIndex ? -1 : 1;
+    }
+
+    function scrollChatGPT(entry, index, deadline) {
+        const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const selector = entry.searchId ? chatGPTMessageSelector(entry.searchId) : null;
         const input = new AbortController();
-        const scroll = { frame: 0, input };
+        const scroll = { frame: 0, input, messageLink: null };
         activeScroll = scroll;
 
+        const transcript = document.querySelector('main');
         for (const event of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
-            scroller.addEventListener(event, stopChatGPTScroll, { passive: true, signal: input.signal });
+            transcript?.addEventListener(event, stopChatGPTScroll, { passive: true, signal: input.signal });
         }
         window.addEventListener('blur', stopChatGPTScroll, { signal: input.signal });
 
-        let direction = index < nearestIndex ? -1 : 1;
-        let speed = 0;
-        let stoppedFrames = 0;
-        let alignedFrames = 0;
-        const started = performance.now();
-        let previousFrame = started;
+        let scroller;
+        let controller;
+        let animationStart;
+        let duration;
+        let previousEased = 0;
+        let search;
+        let lastDirection;
+
+        function scrollBy(step, useController = true) {
+            if (controller && useController) {
+                const fromBottom = controller.getLastScrollDistanceFromBottomPx();
+                controller.scrollToDistanceFromBottomPx(fromBottom - step, 'instant', 'user');
+            } else {
+                scroller.scrollBy({ top: step, behavior: 'instant' });
+            }
+        }
+
+        function searchForTarget(now) {
+            const height = scroller?.clientHeight;
+            if (!height) return false;
+            if (!search || search.scroller !== scroller) {
+                search = {
+                    scroller,
+                    direction: lastDirection || chatGPTSearchDirection(scroller, entry, index),
+                    deadline: now + chatGPTSearchBudget,
+                    previousFrame: now - (reducedMotion ? 100 : 16),
+                    speed: 0,
+                    useController: true,
+                    stalledSince: null
+                };
+            }
+            if (now >= search.deadline || (search.stalledSince !== null && now - search.stalledSince >= 300)) {
+                return false;
+            }
+
+            const elapsed = now - search.previousFrame;
+            if (reducedMotion && elapsed < 100) return true;
+            const seconds = Math.min(elapsed, 32) / 1000;
+            search.previousFrame = now;
+            search.speed = Math.min(9000, height * 12, search.speed + 14000 * seconds);
+            // Advance in overlapping viewports so ChatGPT can mount turns along the way.
+            const step = reducedMotion ? height * 0.85 : Math.min(height * 0.3, Math.max(1, search.speed * seconds));
+            const previousTop = scroller.scrollTop;
+            if (search.stalledSince !== null && now - search.stalledSince >= 80) search.useController = false;
+            scrollBy(search.direction * step, search.useController);
+            search.stalledSince = Math.abs(scroller.scrollTop - previousTop) < 0.5 ?
+                search.stalledSince ?? now : null;
+            return true;
+        }
+
+        function finish(target) {
+            stopChatGPTScroll();
+            if (target.isConnected) highlightQuestion(target);
+        }
 
         function move(now) {
-            if (!scroller.isConnected || route !== location.pathname) {
+            if (activeScroll !== scroll) return;
+            if (route !== location.pathname) {
                 stopChatGPTScroll();
                 return;
             }
 
-            const target = scroller.querySelector(selector);
-            const distance = target ? distanceTo(target) : direction * Infinity;
-            const remaining = Math.abs(distance);
-            alignedFrames = remaining < 2 ? alignedFrames + 1 : 0;
-
-            if (alignedFrames >= 3 || stoppedFrames >= 12 || (!controller && now - started > 12000)) {
-                stopChatGPTScroll();
-                const viewport = scroller.getBoundingClientRect();
-                const bubble = target?.getBoundingClientRect();
-                if (bubble && bubble.bottom > viewport.top && bubble.top < viewport.bottom) highlightQuestion(target);
-                else jumpToChatGPTMessage(entry);
-                return;
+            if (!scroller?.isConnected) {
+                scroller = document.querySelector(chatGPTScroller);
+                controller = scroller && getChatGPTScrollController(scroller);
             }
-
-            const seconds = Math.min((now - previousFrame) / 1000, .032);
-            previousFrame = now;
-            if (remaining >= 2) {
-                const nextDirection = Math.sign(distance);
-                if (nextDirection !== direction) speed = 0;
-                direction = nextDirection;
-                const viewportHeight = scroller.clientHeight;
-                const distanceInScreens = remaining / Math.max(1, viewportHeight);
-                const longJumpBoost = 1 + 0.65 * Math.min(1, Math.max(0, (distanceInScreens - 1) / 4));
-                const brakingSpeed = Math.sqrt(remaining) * 50 * longJumpBoost;
-                speed = Math.min(9000, viewportHeight * 12, brakingSpeed, speed + 14000 * seconds);
-                const frameStep = Math.min(speed * seconds, viewportHeight * 0.3);
-                const step = direction * Math.min(remaining, Math.max(1, frameStep));
-                const before = scroller.scrollTop;
-                if (controller) {
-                    const fromBottom = controller.getLastScrollDistanceFromBottomPx();
-                    controller.scrollToDistanceFromBottomPx(fromBottom - step, 'instant', 'user');
-                } else {
-                    scroller.scrollBy({ top: step, behavior: 'instant' });
+            const scope = scroller || document.querySelector('main');
+            const target = scope?.contains(entry.target) ? entry.target : selector && scope?.querySelector(selector);
+            const messageLink = scroll.messageLink;
+            if (!target?.getClientRects().length) {
+                if (!entry.searchId || (messageLink && now >= messageLink.expiresAt)) {
+                    stopChatGPTScroll();
+                    return;
                 }
-                stoppedFrames = Math.abs(scroller.scrollTop - before) < .25 ? stoppedFrames + 1 : 0;
+                if (!messageLink && !searchForTarget(now)) requestChatGPTMessage(scroll, entry.searchId);
+                animationStart = undefined;
+                scroll.frame = requestAnimationFrame(move);
+                return;
+            }
+
+            if (!scroller) {
+                target.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+                finish(target);
+                return;
+            }
+            const rawDistance = distanceToChatGPTQuestion(scroller, target);
+            const top = scroller.scrollTop;
+            const distance = Math.max(-top, Math.min(rawDistance, scroller.scrollHeight - scroller.clientHeight - top));
+            if (Math.abs(distance) >= 1) lastDirection = Math.sign(distance);
+            if (animationStart === undefined) {
+                animationStart = now;
+                const screens = Math.abs(distance) / Math.max(1, scroller.clientHeight);
+                const budget = search ? Math.max(180, deadline - now) : deadline - now;
+                duration = Math.min(budget, Math.max(220, 180 + screens * 120));
+                previousEased = 0;
+            }
+            if (reducedMotion || now >= animationStart + duration || Math.abs(distance) < 1) {
+                scrollBy(distance, false);
+                if (target.isConnected) {
+                    const viewport = scroller.getBoundingClientRect();
+                    const bubble = target.getBoundingClientRect();
+                    if (bubble.bottom <= viewport.top || bubble.top >= viewport.bottom) {
+                        target.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+                    }
+                    finish(target);
+                    return;
+                }
+                animationStart = undefined;
+            } else {
+                const progress = Math.max(0, (now - animationStart) / duration);
+                const eased = progress * progress * (3 - 2 * progress);
+                // Recalculate the remaining distance when the transcript changes height.
+                scrollBy(distance * (eased - previousEased) / (1 - previousEased));
+                previousEased = eased;
             }
             scroll.frame = requestAnimationFrame(move);
         }
 
-        scroll.frame = requestAnimationFrame(move);
+        move(performance.now());
     }
 
     function jumpToQuestion(index) {
+        const deadline = performance.now() + chatGPTJumpBudget;
         const liveIndex = resolveEntryIndex(index);
         const entry = entries[liveIndex];
         if (!entry) return;
 
         stopChatGPTScroll();
-        if (entry.searchId) scrollChatGPT(entry, liveIndex);
+        if (isChatGPT) scrollChatGPT(entry, liveIndex, deadline);
         else scrollToQuestion(entry.target);
         selectedIndex = liveIndex;
         renderSelection();
